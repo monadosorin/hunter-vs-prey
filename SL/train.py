@@ -30,32 +30,90 @@ OUT = ROOT.parent / "Assets" / "HunterVsPrey" / "Resources" / "SL"
 REPORTS = ROOT / "reports"
 
 # Class order MUST match the C# enums (PreyBot.Act / HunterBot.Act).
+# "quick": actions that are a single button press (label, feature, "was it possible?" test), see fix_quick_actions.
 MODELS = {
     "prey_policy": dict(prefix="prey", kind="classifier",
-                        classes=["Escape", "Fight", "Evade", "Collect", "TakeOver", "Explore"]),
+                        classes=["Escape", "Fight", "Evade", "Collect", "TakeOver", "Explore"],
+                        quick=[("Fight", "has_ammo", lambda v: v > 0.5)]),
     "hunter_policy": dict(prefix="hunter", kind="classifier",
-                          classes=["Attack", "Pursue", "Investigate", "Xray", "Guard", "Patrol"]),
+                          classes=["Attack", "Pursue", "Investigate", "Xray", "Guard", "Patrol"],
+                          quick=[("Attack", "tag_cd", lambda v: v < 0.01), ("Xray", "xray_ready", lambda v: v > 0.5)]),
     "hunter_target": dict(prefix="hunter_target", kind="regressor", classes=["priority"]),
 }
 
 
-def load_matches(prefix):
-    """One array per recorded match file: (features, target), plus the feature names from the header."""
+def fix_quick_actions(rows, names, classes, quick):
+    """
+    A one-press action (a tag, a paintball, switching on the X-Ray) gets its label in the first row saved AFTER the
+    press, when it's already used up: the swing is on cooldown in 100% of the recorded Attack rows. Trained on that, the
+    network learns "tag only when you can't", and in the game (where a bot may only swing when the swing is ready) an SL
+    Hunter never swings. So the label moves back to the last row before the press (≤ 0.3 s earlier, when the action was
+    still possible) and the rows after the press are dropped. Rows where it was still possible keep their label
+    (e.g. a Prey lining up a shot with the ball still loaded).
+    Returns the fixed rows, how many labels moved back, and how many rows were dropped.
+    """
+    if not quick:
+        return rows, 0, 0
+    y = rows[:, -1].astype(int)
+    drop = np.zeros(len(rows), dtype=bool)
+    moved = 0
+    for label, feature, possible in quick:
+        k, col = classes.index(label), names.index(feature)
+        for i in range(len(rows)):
+            if y[i] != k or possible(rows[i, col]):
+                continue
+            drop[i] = True  # after the press: the action wasn't possible any more
+            for j in range(i - 1, max(-1, i - 4), -1):
+                if drop[j]:
+                    continue
+                if possible(rows[j, col]):
+                    if y[j] != k:
+                        y[j] = k
+                        moved += 1
+                    break
+    rows = rows.copy()
+    rows[:, -1] = y
+    return rows[~drop], moved, int(drop.sum())
+
+
+def load_matches(prefix, keep_prev=False, classes=None, quick=None):
+    """
+    One array per recorded match file: (features, target), plus the names of the features used.
+    One-press actions are relabelled to the moment before the press first (see fix_quick_actions).
+
+    The "prev_*" columns (what the player was doing 0.1 s earlier) are left out unless keep_prev: the player is still
+    doing the same thing 99% of the time, so a network given them learns "repeat the last action" (99% accuracy) and
+    in the game it never switches (a Patrol-ing Hunter kept patrolling forever). Without them it has to decide from the
+    situation. The game feeds a model only the inputs it was trained on (matched by name), so the recordings keep them.
+    """
     pattern = re.compile(rf"{re.escape(prefix)}_(\d{{8}}_\d{{6}}|manual)\.csv")
     files = sorted(f for f in DATA.glob("*.csv") if pattern.fullmatch(f.name))
-    matches, names = [], None
+    matches, header0, keep = [], None, None
+    moved = dropped = 0
     for f in files:
         with open(f, encoding="utf-8-sig") as fh:
             header = fh.readline().strip().split(",")
         rows = np.loadtxt(f, delimiter=",", skiprows=1, ndmin=2, dtype=np.float32)
         if rows.size == 0:
             continue
-        if names is None:
-            names = header[:-1]
-        elif header[:-1] != names:
+        if header0 is None:
+            header0 = header[:-1]
+            keep = [i for i, n in enumerate(header0) if keep_prev or not n.startswith("prev_")]
+        elif header[:-1] != header0:
             print(f"  ! skipping {f.name}: different feature layout (recorded with an older version?)")
             continue
-        matches.append((rows[:, :-1], rows[:, -1]))
+        rows, m, d = fix_quick_actions(rows, header0, classes, quick)
+        moved += m
+        dropped += d
+        if len(rows) == 0:
+            continue
+        matches.append((rows[:, keep], rows[:, -1]))
+    names = [header0[i] for i in keep] if header0 else None
+    if header0 and len(names) < len(header0):
+        print(f"  left out: {', '.join(n for n in header0 if n not in names)}")
+    if quick:
+        print(f"  one-press actions ({', '.join(q[0] for q in quick)}): {moved} labels moved to just before the press, "
+              f"{dropped} rows after the press dropped")
     return matches, names
 
 
@@ -84,7 +142,7 @@ def make_mlp(n_in, hidden, n_out, layers):
 
 def train_model(name, spec, args):
     print(f"\n=== {name} ===")
-    matches, names = load_matches(spec["prefix"])
+    matches, names = load_matches(spec["prefix"], args.keep_prev, spec["classes"], spec.get("quick"))
     if not matches:
         print(f"  no data: expected {spec['prefix']}_<date>_<time>.csv files in {DATA}")
         return
@@ -237,6 +295,9 @@ def main():
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--val", type=float, default=0.2, help="fraction of matches held out for validation")
     p.add_argument("--seed", type=int, default=7)
+    p.add_argument("--keep-prev", action="store_true",
+                   help="also train on the prev_* inputs (what the player was doing 0.1 s earlier); off by default "
+                        "because the network then just repeats its last action")
     args = p.parse_args()
     unknown = [m for m in args.models if m not in MODELS]
     if unknown:

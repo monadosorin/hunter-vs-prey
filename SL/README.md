@@ -62,9 +62,20 @@ uv run train.py prey_policy --epochs 80 --hidden 128
 The script:
 - holds out 20% of the **matches** for validation;
 - uses class weights, so rare actions (Fight, X-Ray, Escape) still count;
+- **leaves out the `prev_*` inputs** (what you were doing 0.1 s earlier). You're still doing the same thing 99% of
+  the time, so with them the network learns "repeat the last action": 99.5% validation accuracy, but in the game an SL
+  Hunter patrolled 99% of the time and never chased anyone. Without them it has to read the situation (≈80–90%
+  accuracy, and it switches behaviour properly). `--keep-prev` puts them back to compare. The game feeds a model
+  only the inputs it was trained on (matched by name), so recordings keep all columns;
+- **moves one-press actions back to the moment before the press** (Attack, X-Ray, a fired paintball). The recorder
+  labels them in the first row after the press, when they're already used up (the swing was on cooldown in 100% of
+  Attack rows), so the network learned "tag only when you can't" and SL Hunters never swung. The label goes to the
+  last row where the action was still possible (≤ 0.3 s earlier) and the rows after the press are dropped;
 - prints accuracy and a confusion matrix (what you did vs what the model predicts);
 - saves plots in `SL/reports/`;
 - exports the models to `Assets/HunterVsPrey/Resources/SL/*.json`.
+
+Only the recordings you want to learn from should be in `SL/data` (e.g. only matches you won).
 
 ## 3. Play against it
 

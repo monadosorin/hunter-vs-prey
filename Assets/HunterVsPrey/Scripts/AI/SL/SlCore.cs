@@ -161,24 +161,40 @@ namespace HunterVsPrey
                     m = null;
                 }
             }
-            cache[name] = m;
+            // Only remember models that loaded: a model trained while the game is open shows up the next time it's asked for
+            // (caching "missing" kept the menu on "not trained yet" until Unity reloaded).
+            if (m != null) cache[name] = m;
             return m;
         }
 
         public static bool Exists(string name) => Load(name) != null;
 
-        /// <summary>Checks the model was trained on the same feature layout the game produces now.</summary>
+        /// <summary>For each model input, where it is in the game's feature list (the model may use only some of them).</summary>
+        int[] inputIndex;
+
+        /// <summary>
+        /// Checks every input the model was trained on is still produced by the game (matched by name), and remembers
+        /// where each one is. A model can use just some of the game's features: train.py leaves out "prev_*" by default.
+        /// </summary>
         public bool Matches(string[] featureNames)
         {
-            if (d.featureNames == null || d.featureNames.Length != featureNames.Length) return false;
-            for (int k = 0; k < featureNames.Length; k++) if (d.featureNames[k] != featureNames[k]) return false;
+            if (d.featureNames == null || d.featureNames.Length != Inputs) return false;
+            var map = new int[d.featureNames.Length];
+            for (int k = 0; k < map.Length; k++)
+                if ((map[k] = Array.IndexOf(featureNames, d.featureNames[k])) < 0) return false;
+            inputIndex = map;
             return true;
         }
 
+        /// <summary>Run the network on the game's full feature vector (only the inputs the model was trained on are used).</summary>
         public float[] Forward(float[] x)
         {
             var a = buffers[0];
-            for (int k = 0; k < a.Length; k++) a[k] = (x[k] - d.mean[k]) / (d.std[k] > 1e-6f ? d.std[k] : 1f);
+            for (int k = 0; k < a.Length; k++)
+            {
+                float v = inputIndex != null ? x[inputIndex[k]] : x[k];
+                a[k] = (v - d.mean[k]) / (d.std[k] > 1e-6f ? d.std[k] : 1f);
+            }
             int w = 0, b = 0;
             for (int l = 1; l < d.sizes.Length; l++)
             {
