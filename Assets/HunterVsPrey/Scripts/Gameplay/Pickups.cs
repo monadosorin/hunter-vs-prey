@@ -6,12 +6,17 @@ namespace HunterVsPrey
     public class Ball : MonoBehaviour
     {
         public PreyColor Color { get; private set; }
-        /// <summary>A Prey pointed it out: every Prey sees it through walls for a few seconds.</summary>
-        public bool Marked => Time.time < markedUntil;
-        float markedUntil = -1f;
+        /// <summary>Every Prey sees it through walls: a Prey pointed it out (for a few seconds), or it's been revealed.</summary>
+        public bool Marked => Revealed || Time.time < markedUntil;
+        /// <summary>Nobody collected it for a while after it appeared, so every Prey is shown where it is until it's collected.</summary>
+        public bool Revealed { get; private set; }
+        /// <summary>Seconds since it appeared.</summary>
+        public float Age => Time.time - spawnedAt;
+        float markedUntil = -1f, spawnedAt;
         Vector3 basePos;
 
         public void Mark(float duration) => markedUntil = Time.time + duration;
+        public void Reveal() => Revealed = true;
 
         public static Ball Spawn(PreyColor c, Vector3 pos)
         {
@@ -20,6 +25,7 @@ namespace HunterVsPrey
             var b = go.AddComponent<Ball>();
             b.Color = c;
             b.basePos = pos;
+            b.spawnedAt = Time.time;
             return b;
         }
 

@@ -171,15 +171,15 @@ namespace HunterVsPrey
             Sense();
             output = new ActorInput();
             previous = current;
-            if (UsesSL)
+            if (UsesSL) DecideSL();
+            else
             {
-                DecideSL();
-                return output;
+                tree.Tick();
+                current = Label();
+                TraceDecision();
             }
-            tree.Tick();
-            current = Label();
-            TraceDecision();
-            return output;
+            if (current != Act.Attack) reachPrey = null; // the next Prey in reach gets a fresh swing delay
+            return Hesitate(output, (int)current, current == Act.Attack); // tagging has its own swing delay
         }
 
         Act Label()
@@ -257,12 +257,15 @@ namespace HunterVsPrey
         void Sense()
         {
             float freshest = float.PositiveInfinity;
+            bool xrayRobot = hunter.XrayActive && skill.XrayInstant;
+            if (!xrayRobot) ReadXrayLikeAPerson();
             foreach (var p in match.Prey)
             {
                 if (!p.IsActive) { perception.Forget(p); if (target == p) target = null; continue; }
-                if (perception.Observe(p, Vision.CanSee(hunter, p), p.transform.position))
+                bool visible = See(p);
+                if (perception.Observe(p, visible, p.transform.position, visible ? NoticeDelay(p.Chest, p) : 0f))
                     Callout(p, p.transform.position, 1f);
-                if (hunter.XrayActive) perception.Inform(p, p.transform.position); // the one "wallhack"
+                if (xrayRobot) perception.Inform(p, p.transform.position); // the one "wallhack": every Prey, live
                 freshest = Mathf.Min(freshest, perception.Age(p));
             }
             if (freshest < 2f) lastContact = Time.time;
@@ -271,7 +274,8 @@ namespace HunterVsPrey
             if (match.GateOpen)
             {
                 Vector3 g = match.Gate.transform.position;
-                if (perception.Observe(match.Gate, Vision.CanSeePoint(hunter, g + Vector3.up * 1.6f), g)) Callout(match.Gate, g, 5f);
+                bool visible = SeePoint(g + Vector3.up * 1.6f);
+                if (perception.Observe(match.Gate, visible, g, visible ? NoticeDelay(g + Vector3.up * 1.6f) : 0f)) Callout(match.Gate, g, 5f);
             }
             gateKnown = match.GateOpen && perception.Recall(match.Gate, 300f, out gatePos);
 
@@ -364,7 +368,7 @@ namespace HunterVsPrey
         public HunterBot InitShadow(MatchManager m, HunterActor h)
         {
             Init(m, h);
-            Shadow = true;
+            BecomeShadow();
             UsesSL = false; // it records the human; it never decides anything
             return this;
         }
@@ -417,18 +421,50 @@ namespace HunterVsPrey
 
         // ======================= Actions =======================
 
+        // Human-like tagging (all from the bot profile; the Robot profile never makes these mistakes):
+        // a beat before swinging, sometimes swinging at a Prey that's still flashing, sometimes swinging too early.
+        PreyActor reachPrey, flashPrey, earlyPrey;
+        float reachSince, swingDelay, flashHurtTime;
+        bool swingAtFlash, earlyRolled;
+        /// <summary>Metres past tag reach where an over-eager swing can happen.</summary>
+        const float EarlyReach = 1.5f;
+
         bool CanTagNow()
         {
             var reach = hunter.PreyInTagReach();
-            // don't waste the swing on a Prey that's still flashing (i-frames are visible)
-            return reach && perception.Noticed(reach) && hunter.TagCd <= 0f && reach.InvulnLeft <= 0f;
+            if (!reach || !perception.Noticed(reach) || hunter.TagCd > 0f) return false;
+            // a flashing Prey can't be tagged (the i-frames are visible): a careful player waits it out
+            return reach.InvulnLeft <= 0f || WillSwingAtFlashing(reach);
+        }
+
+        /// <summary>Rolled once per flash: does this Hunter swing at a Prey it can't tag yet?</summary>
+        bool WillSwingAtFlashing(PreyActor p)
+        {
+            if (flashPrey != p || flashHurtTime != p.LastHurtTime)
+            {
+                flashPrey = p;
+                flashHurtTime = p.LastHurtTime;
+                swingAtFlash = skill.RollSwingAtFlashing();
+            }
+            return swingAtFlash;
         }
 
         BtStatus Tag()
         {
             var reach = hunter.PreyInTagReach();
             output = Travel(reach.transform.position, dt, reach.Chest);
-            output.primary = true;
+            if (reach != reachPrey)
+            {
+                reachPrey = reach;
+                reachSince = Time.time;
+                swingDelay = skill.SampleSwingDelay();
+            }
+            if (Time.time - reachSince >= swingDelay)
+            {
+                output.primary = true;
+                reachPrey = null; // the next swing waits again
+                if (reach.InvulnLeft > 0f) swingAtFlash = false; // wasted it; don't keep swinging at the same flash
+            }
             return BtStatus.Success;
         }
 
@@ -437,10 +473,29 @@ namespace HunterVsPrey
             perception.Recall(target, 1f, out var pos);
             Vector3 vel = perception.Velocity(target);
             float d = Vector3.Distance(pos, hunter.transform.position);
-            Vector3 lead = pos + vel * Mathf.Clamp(d / 6f, 0f, 0.8f); // cut them off a little
+            Vector3 lead = pos + vel * (Mathf.Clamp(d / 6f, 0f, 0.8f) * skill.ChaseLead); // cut them off a little
             Vector3 dest = Arena.Snap(lead, 3f) ?? pos;
             output = Travel(dest, dt, perception.Noticed(target) ? target.Chest : (Vector3?)null);
+            if (EarlySwing()) output.primary = true; // too eager: swings just out of reach and wastes the cooldown
             return BtStatus.Running;
+        }
+
+        /// <summary>Just out of reach, facing the Prey, swing ready: rolled once each time the Hunter closes in.</summary>
+        bool EarlySwing()
+        {
+            bool close = false;
+            if (target && perception.Noticed(target) && hunter.TagCd <= 0f)
+            {
+                Vector3 to = target.Chest - hunter.EyePos;
+                float d = to.magnitude, reach = HunterActor.TagRange + 0.4f;
+                close = d > reach && d < reach + EarlyReach &&
+                        Vector3.Angle(hunter.transform.forward, new Vector3(to.x, 0f, to.z)) < HunterActor.TagAngle;
+            }
+            if (!close) { earlyRolled = false; return false; }
+            if (earlyRolled && earlyPrey == target) return false;
+            earlyRolled = true;
+            earlyPrey = target;
+            return skill.RollEarlySwing();
         }
 
         /// <summary>
@@ -503,6 +558,55 @@ namespace HunterVsPrey
             for (int k = 0; k < picks.Count && k < 2; k++) searchPoints.Add(picks[k].p);
         }
 
+        // ---- reading the X-Ray like a person (bot profile; the Robot profile knows every Prey, live) ----
+        // A player sees a marker per Prey (pinned to the screen edge if it's behind them) and has to take them in one
+        // at a time. So: a moment to react, then one marker per "read time", nearest the crosshair first. Each read is
+        // a snapshot of where that Prey was (no running direction), and an edge-pinned marker is only roughly placed.
+        bool xrayWasOn;
+        float xrayReadAt;
+        PreyActor xrayReading;
+        readonly System.Collections.Generic.HashSet<PreyActor> xrayRead = new();
+
+        void ReadXrayLikeAPerson()
+        {
+            if (!hunter.XrayActive) { xrayWasOn = false; xrayReading = null; return; }
+            if (!xrayWasOn)
+            {
+                xrayWasOn = true;
+                xrayRead.Clear();
+                xrayReading = null;
+                xrayReadAt = Time.time + skill.SampleReaction(); // take in the screen first
+            }
+            if (!xrayReading || !xrayReading.IsActive)
+            {
+                xrayReading = NextXrayMarker();
+                if (!xrayReading) return;
+                xrayReadAt = Mathf.Max(xrayReadAt, Time.time) + skill.SampleXrayRead();
+            }
+            if (Time.time < xrayReadAt) return;
+            var p = xrayReading;
+            Vector3 pos = p.transform.position;
+            if (!InView(p.Chest)) // marker pinned to the screen edge: direction and distance, roughly
+                pos = Arena.Snap(pos + skill.SampleXrayEdgeError(Vector3.Distance(pos, hunter.transform.position)), 3f) ?? pos;
+            perception.Inform(p, pos, 0.05f); // a snapshot: where it was, not which way it's going
+            xrayRead.Add(p);
+            xrayReading = null;
+        }
+
+        /// <summary>The unread Prey marker nearest the crosshair.</summary>
+        PreyActor NextXrayMarker()
+        {
+            PreyActor best = null;
+            float bestAngle = float.MaxValue;
+            foreach (var p in match.Prey)
+            {
+                if (!p.IsActive || xrayRead.Contains(p)) continue;
+                float a = Vector3.Angle(hunter.Eye.forward, p.Chest - hunter.EyePos);
+                if (a < bestAngle) { bestAngle = a; best = p; }
+            }
+            return best;
+        }
+
         BtStatus UseXray()
         {
             Patrol();
@@ -538,7 +642,7 @@ namespace HunterVsPrey
             Vector3 side = Vector3.Cross(Vector3.up, gatePos - hunter.transform.position).normalized;
             output = Drive(Vector3.zero, gatePos + Vector3.up * 1.6f + side * Mathf.Sin(Time.time * 0.8f) * 8f, false, dt);
             // it teleported (anti-camp) and we can see the empty spot → forget it
-            if (Vision.CanSeePoint(hunter, gatePos + Vector3.up * 1.6f) && (match.Gate.transform.position - gatePos).sqrMagnitude > 1f)
+            if (SeePoint(gatePos + Vector3.up * 1.6f) && (match.Gate.transform.position - gatePos).sqrMagnitude > 1f)
                 perception.Forget(match.Gate);
             return BtStatus.Running;
         }

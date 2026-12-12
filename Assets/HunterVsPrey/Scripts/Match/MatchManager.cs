@@ -13,6 +13,8 @@ namespace HunterVsPrey
         public float matchDuration = 300f;
         public float ballRespawnDelay = 1f;
         public float ballMinDistance = 18f;
+        [Tooltip("A ball nobody has collected this many seconds after it appeared is revealed to every Prey until it's collected (0 = never).")]
+        public float ballRevealAfter = 60f;
 
         [Header("Anti-camping")]
         public float gateCampRadius = 8f;
@@ -36,6 +38,8 @@ namespace HunterVsPrey
         public IEnumerable<Actor> AllActors => Hunters.Cast<Actor>().Concat(Prey);
 
         public readonly List<(string text, float time)> Feed = new();
+        /// <summary>Bot teammates' callouts passed on to the human player (feed line + HUD marker).</summary>
+        public readonly HumanPings Pings = new();
 
         // One X-Ray shared by the Hunter team: whoever uses it puts it on cooldown for both.
         public float TeamXrayCd { get; private set; }
@@ -240,6 +244,7 @@ namespace HunterVsPrey
             UpdateBuckets(dt);
             UpdateGate(dt);
             CheckWin();
+            Pings.Tick(this);
             Feed.RemoveAll(f => Time.time - f.time > 6f);
         }
 
@@ -262,6 +267,12 @@ namespace HunterVsPrey
                     ballTimers[c] -= dt;
                     if (ballTimers[c] <= 0f) Balls[c] = Ball.Spawn(c, Arena.BallSpot(BallAvoidList(c), ballMinDistance));
                     continue;
+                }
+                // not found for a while: show every Prey where it is (until it's collected)
+                if (!ball.Revealed && ballRevealAfter > 0f && ball.Age >= ballRevealAfter)
+                {
+                    ball.Reveal();
+                    Log($"{c}'s ball wasn't found for {ballRevealAfter:0}s: every Prey can see it now");
                 }
                 // collect: only whoever carries this colour's bucket
                 var holder = bucket.Holder;

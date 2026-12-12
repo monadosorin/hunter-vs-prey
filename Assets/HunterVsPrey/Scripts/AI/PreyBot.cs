@@ -15,8 +15,14 @@ namespace HunterVsPrey
     ///   ├─ Take Over  my buckets are full, a dropped bucket is known       → Pick it up
     ///   └─ Explore    search unseen areas, away from known Hunters
     ///
-    /// Fair: no GPS. Balls, buckets, the Gate and Hunters are known only by sight (110° cone, line of sight,
-    /// 200–300 ms reaction), by teammate callouts (~1 s delay, like voice chat) or by feeling a tag.
+    /// Chase memory: a Hunter seen coming at me is assumed to still be on my tail after it drops out of sight
+    /// (fuzzy "Still chasing me?": how long since I saw it, how close it was, whether I turned a corner since).
+    /// While I'm sure, I keep running as if I could see it, break line of sight and turn off my line (so its
+    /// guess of where I went is wrong), and I don't stop to look back; once I'm unsure, I peek.
+    ///
+    /// Fair: no GPS. Balls, buckets, the Gate and Hunters are known only by sight (view cone, line of sight,
+    /// reaction time: see the bot profile), by teammate callouts (~1 s delay, like voice chat), by feeling a tag,
+    /// or by a teammate showing a ball (the "show ball" ability: every Prey is told where it is).
     /// </summary>
     public class PreyBot : BotBase
     {
@@ -40,9 +46,30 @@ namespace HunterVsPrey
         /// the more it pays off (and the more it's needed).
         /// </summary>
         public static readonly FuzzySystem CourageFis = new("Courage", 3);
+        /// <summary>
+        /// Is that Hunter still on my tail now that I can't see it? (seconds since I last saw it, how close behind it was,
+        /// how far my route has turned away from the way it was running, e.g. round a corner)
+        /// </summary>
+        public static readonly FuzzySystem ChaseFis = new("Still chasing me?", 3);
 
         static PreyBot()
         {
+            var lost = ChaseFis.Input("TimeSinceSeen", 0f, 15f)
+                .Term("Short", Mf.Left(1.5f, 3f)).Term("Medium", Mf.Tri(2f, 5f, 9f)).Term("Long", Mf.Right(7f, 12f));
+            var gap = ChaseFis.Input("GapWhenLost", 0f, 30f)
+                .Term("Close", Mf.Left(6f, 12f)).Term("Far", Mf.Right(8f, 18f));
+            var turned = ChaseFis.Input("RouteTurned", 0f, 180f)
+                .Term("Straight", Mf.Left(25f, 50f)).Term("Turned", Mf.Right(35f, 75f));
+            ChaseFis.Output01("Belief");
+            ChaseFis
+                .Rule(lost["Short"], "High")                                        // it was right there a moment ago
+                .Rule(lost["Medium"] & gap["Close"] & turned["Straight"], "High")   // close behind and I ran straight on
+                .Rule(lost["Medium"] & gap["Close"] & turned["Turned"], "Medium")
+                .Rule(lost["Medium"] & gap["Far"] & turned["Straight"], "Medium")
+                .Rule(lost["Medium"] & gap["Far"] & turned["Turned"], "Low")        // lost it round a corner
+                .Rule(lost["Long"] & gap["Close"] & turned["Straight"], "Medium")
+                .Rule(lost["Long"] & (gap["Far"] | turned["Turned"]), "Low");
+
             var dist = DangerFis.Input("HunterDistance", 0f, 40f)
                 .Term("Close", Mf.Left(4f, 8f)).Term("Medium", Mf.Tri(5f, 11f, 18f)).Term("Far", Mf.Right(13f, 24f));
             var age = DangerFis.Input("InfoAge", 0f, 8f)
@@ -135,8 +162,11 @@ namespace HunterVsPrey
         Vector3 goalDirection; // first leg of the A* path to the goal
 
         readonly System.Collections.Generic.Dictionary<HunterActor, float> stunnedUntil = new();
-        Vector3 fleePoint, aimError;
+        Vector3 fleePoint;
         float fleeTimer, glanceBackTimer;
+        // this shot's mistakes, picked when a fight starts: which way the aim is off, and how much lead/arc it allows for
+        Vector3 aimErrorDir;
+        float leadSkill = 1f;
 
         // Staying calm (no back-and-forth): keep an escape spot for a while, commit to fleeing for a moment once
         // started, rest a moment before starting again, and peek back from cover before deciding what next.
@@ -154,6 +184,36 @@ namespace HunterVsPrey
         Vector3 camperPos, shotSpot;
         float camperDist, courage, shotTimer;
         bool camperSeen;
+
+        // ---- chase memory ----
+        /// <summary>Belief at or above this: "it's still behind me" (keep running, don't look back).</summary>
+        const float SureChasing = 0.55f;
+        /// <summary>Below this: "I've lost it" (stop assuming; peeking back is fine).</summary>
+        const float LostIt = 0.35f;
+
+        /// <summary>What I remember about one Hunter that was chasing me.</summary>
+        class Chase
+        {
+            public bool on;            // it was coming at me when I last saw it
+            public float gap;          // how far behind me it was
+            public Vector3 myPosWhenLost, itsRunDir;
+            public float belief;       // fuzzy "still chasing me?" (1 while I can see it)
+        }
+        readonly System.Collections.Generic.Dictionary<HunterActor, Chase> chases = new();
+        /// <summary>Belief that the current threat is still on my tail (0 if it isn't chasing me).</summary>
+        float threatBelief;
+        HunterActor lastThreat;
+        bool lastThreatSeen;
+        // a juke: just broke line of sight with a chaser → turn off my line for a moment, away from where it will look
+        float jukeUntil = -99f;
+        Vector3 jukeAvoidDir;
+
+        // my own recent path (a chaser follows it), sampled every 0.2 s for ~12 s
+        const int TrailLength = 64;
+        readonly Vector3[] trail = new Vector3[TrailLength];
+        readonly float[] trailTime = new float[TrailLength];
+        int trailHead, trailCount;
+        float trailTimer;
 
         // ======================= Supervised learning =======================
 
@@ -176,7 +236,7 @@ namespace HunterVsPrey
         };
         public const string PolicyModel = "prey_policy", Dataset = "prey";
 
-        struct HunterInfo { public HunterActor h; public Vector3 pos; public float dist, age, closing; public bool seen, stunned; }
+        struct HunterInfo { public HunterActor h; public Vector3 pos; public float dist, age, closing, belief; public bool seen, stunned; }
         readonly System.Collections.Generic.List<HunterInfo> known = new();
         readonly float[] features = new float[FeatureNames.Length];
         readonly bool[] valid = new bool[6];
@@ -222,6 +282,7 @@ namespace HunterVsPrey
         {
             this.dt = dt;
             TickExploration(dt);
+            RecordTrail(dt);
             Listen();
             SenseHunters();
             SenseObjects();
@@ -247,8 +308,79 @@ namespace HunterVsPrey
                 current = Label();
                 TraceDecision();
             }
+            output = Hesitate(output, (int)current, current == Act.Evade); // running away is a reflex, not a decision
             UseAbilities();
             return output;
+        }
+
+        // ======================= Chase memory =======================
+
+        void RecordTrail(float dt)
+        {
+            trailTimer -= dt;
+            if (trailTimer > 0f) return;
+            trailTimer = 0.2f;
+            trail[trailHead] = prey.transform.position;
+            trailTime[trailHead] = Time.time;
+            trailHead = (trailHead + 1) % TrailLength;
+            trailCount = Mathf.Min(trailCount + 1, TrailLength);
+        }
+
+        /// <summary>Where I was about <paramref name="secondsAgo"/> seconds ago (the oldest point I remember if further back).</summary>
+        Vector3 TrailAt(float secondsAgo)
+        {
+            Vector3 p = prey.transform.position;
+            for (int k = 0; k < trailCount; k++)
+            {
+                int idx = (trailHead - 1 - k + TrailLength) % TrailLength;
+                p = trail[idx];
+                if (Time.time - trailTime[idx] >= secondsAgo) break;
+            }
+            return p;
+        }
+
+        /// <summary>
+        /// Update what I remember about a Hunter chasing me, and where I think it is now.
+        /// Seen coming at me (or it just hit me) → it's chasing. Out of sight → fuzzy "still chasing me?" decides how
+        /// sure I am; while sure, I assume it's following my path, as far behind me as it was, still closing in.
+        /// </summary>
+        /// <returns>The belief (0 if it isn't chasing me); <paramref name="pos"/> and <paramref name="closing"/> are updated while I'm sure.</returns>
+        float TrackChase(HunterActor h, bool seen, float age, ref Vector3 pos, ref float closing)
+        {
+            if (!chases.TryGetValue(h, out var c)) chases[h] = c = new Chase();
+            Vector3 me = prey.transform.position;
+            bool justHitMe = prey.LastAttacker == h && Time.time - prey.LastHurtTime < 0.5f;
+            if (seen || justHitMe)
+            {
+                Vector3 toMe = me - pos; toMe.y = 0f;
+                c.on = justHitMe || (closing > 0.5f && toMe.magnitude < 18f);
+                c.gap = toMe.magnitude;
+                c.myPosWhenLost = me;
+                c.itsRunDir = perception.LastVelocity(h); c.itsRunDir.y = 0f;
+                if (c.itsRunDir.sqrMagnitude < 0.25f) c.itsRunDir = toMe; // standing (or just hit me): it was facing me
+                c.belief = c.on ? 1f : 0f;
+                return c.belief;
+            }
+            if (!c.on) return 0f;
+            // how far has my route bent away from the way it was running? (a corner, a juke)
+            Vector3 moved = me - c.myPosWhenLost; moved.y = 0f;
+            float turned = moved.magnitude > 3f && c.itsRunDir.sqrMagnitude > 0.01f ? Vector3.Angle(moved, c.itsRunDir) : 0f;
+            c.belief = ChaseFis.Evaluate(age, c.gap, turned);
+            if (c.belief < LostIt) { c.on = false; return 0f; }
+            if (c.belief >= SureChasing)
+            {
+                // it follows my path, as far behind as it was (it runs about as fast as I do)
+                Vector3 behind = TrailAt(Mathf.Clamp(c.gap / HunterRunSpeed, 0.3f, 6f));
+                Vector3 flat = behind - me; flat.y = 0f;
+                if (flat.magnitude < 2f) // I've been standing still: it's right here, coming from where I last saw it
+                {
+                    Vector3 from = pos - me; from.y = 0f;
+                    behind = me + (from.sqrMagnitude > 0.01f ? from.normalized : -prey.transform.forward) * 2f;
+                }
+                pos = behind;
+                closing = Mathf.Max(closing, 1f);
+            }
+            return c.belief;
         }
 
         // ======================= Team abilities (same for BT and SL brains: not a learned decision) =======================
@@ -286,7 +418,7 @@ namespace HunterVsPrey
         public PreyBot InitShadow(MatchManager m, PreyActor p)
         {
             Init(m, p);
-            Shadow = true;
+            BecomeShadow();
             UsesSL = false; // it records the human; it never decides anything
             return this;
         }
@@ -431,33 +563,44 @@ namespace HunterVsPrey
             camperDist = float.PositiveInfinity;
             exploreAvoid.Clear();
             known.Clear();
+            threatBelief = 0f;
+            bool reasoning = !UsesSL && !Shadow; // the BT brain makes assumptions; SL brains and the recorder keep plain perception
             foreach (var h in match.Hunters)
             {
-                if (!h.IsActive) { perception.Forget(h); continue; }
-                bool seen = perception.Observe(h, Vision.CanSee(prey, h), h.transform.position);
+                if (!h.IsActive) { perception.Forget(h); chases.Remove(h); continue; }
+                bool visible = See(h);
+                bool seen = perception.Observe(h, visible, h.transform.position, visible ? NoticeDelay(h.Chest, h) : 0f);
                 if (seen) Callout(h, h.transform.position, 1.5f);
-                if (!perception.Recall(h, 20f, out var pos)) continue;
-                exploreAvoid.Add(pos);
+                if (!perception.Recall(h, 20f, out var pos)) { chases.Remove(h); continue; }
                 float age = perception.Age(h);
-                if (age > 6f) continue; // too old to act on: stop worrying and get back to work (still avoided when exploring)
                 Vector3 toMe = prey.transform.position - pos; toMe.y = 0;
                 float closing = Vector3.Dot(perception.LastVelocity(h), toMe.normalized); // + = coming at me
-                // Out of sight: remember where it was last and work out where it probably is now.
-                //  · it was chasing me → assume it kept coming for a moment (at most 1.5 s worth: past that it's a
-                //    guess, and a guess that follows me around kept the bot running from nothing)
+                // Was it chasing me? Then, while I'm sure it still is, it's following my path (see TrackChase).
+                float belief = reasoning ? TrackChase(h, seen, age, ref pos, ref closing) : 0f;
+                bool onMyTail = !seen && belief >= SureChasing;
+                // Otherwise: remember where it was last and work out where it probably is now.
+                //  · it was coming at me → assume it kept coming for a moment (at most 1.5 s worth)
                 //  · it was moving elsewhere → it kept going that way for a bit (snapped to where it can walk)
                 //  · it was standing still (camping, guarding) → it's still there
-                if (!seen && closing > 0.5f && age < 4f)
-                    pos += toMe.normalized * Mathf.Min(HunterRunSpeed * Mathf.Min(age, 1.5f), Mathf.Max(0f, toMe.magnitude - 3f));
-                else if (!seen && age > 0.3f)
+                if (!seen && !onMyTail)
                 {
-                    Vector3 drift = perception.LastVelocity(h) * Mathf.Min(age, 1.5f);
-                    if (drift.sqrMagnitude > 0.25f) pos = Arena.Snap(pos + drift, 3f) ?? pos;
+                    if (closing > 0.5f && age < 4f)
+                        pos += toMe.normalized * Mathf.Min(HunterRunSpeed * Mathf.Min(age, 1.5f), Mathf.Max(0f, toMe.magnitude - 3f));
+                    else if (age > 0.3f)
+                    {
+                        Vector3 drift = perception.LastVelocity(h) * Mathf.Min(age, 1.5f);
+                        if (drift.sqrMagnitude > 0.25f) pos = Arena.Snap(pos + drift, 3f) ?? pos;
+                    }
                 }
+                exploreAvoid.Add(pos);
+                // too old to act on: get back to work (still avoided when exploring), unless I'm still sure it's on my tail
+                if (age > 6f && belief < LostIt) continue;
+                // while I'm sure it's behind me, it's as good as seeing it: the danger doesn't fade with time
+                float dangerAge = age * (1f - belief);
                 float d = Vector3.Distance(pos, prey.transform.position);
                 if (seen && h.Stunned) stunnedUntil[h] = Time.time + h.StunLeft; // it's flashing
                 bool stunned = stunnedUntil.TryGetValue(h, out var until) && Time.time < until;
-                known.Add(new HunterInfo { h = h, pos = pos, dist = d, age = age, closing = closing, seen = seen, stunned = stunned });
+                known.Add(new HunterInfo { h = h, pos = pos, dist = d, age = reasoning ? dangerAge : age, closing = closing, seen = seen, stunned = stunned, belief = belief });
 
                 // camping a dropped bucket (as far as I know) and not already stunned → a target worth going for
                 if (!stunned && age < 6f && d < camperDist && match.DroppedBucketNear(pos))
@@ -478,12 +621,26 @@ namespace HunterVsPrey
                     danger = dg;
                     pick = info;
                 }
-            if (pick is not { } t) return;
-            threat = t.h;
-            threatPos = t.pos;
-            threatDist = t.dist;
-            threatSeen = t.seen;
-            closingSpeed = t.closing;
+            if (pick is { } t)
+            {
+                threat = t.h;
+                threatPos = t.pos;
+                threatDist = t.dist;
+                threatSeen = t.seen;
+                closingSpeed = t.closing;
+                threatBelief = t.belief;
+            }
+            // Just broke line of sight with the Hunter chasing me: juke. Pick a new escape spot right away, off the line
+            // it was running on, because that's where it will look for me (it guesses from the way I was going).
+            if (threat && threat == lastThreat && lastThreatSeen && !threatSeen && threatBelief >= SureChasing &&
+                chases.TryGetValue(threat, out var chase))
+            {
+                jukeUntil = Time.time + 2.5f;
+                jukeAvoidDir = chase.itsRunDir;
+                fleeTimer = 0f;
+            }
+            lastThreat = threat;
+            lastThreatSeen = threatSeen;
         }
 
         /// <summary>
@@ -499,20 +656,26 @@ namespace HunterVsPrey
                 Vector3 p = ball.transform.position;
                 // Seen directly, or a teammate is showing it and its indicator is in my view (the indicator shows
                 // through walls, but only once I look its way — same 110° cone and reaction time as seeing it).
-                bool indicatorInView = ball.Marked && Vector3.Angle(prey.Eye.forward, p - prey.EyePos) < Vision.Fov * 0.5f;
-                if (perception.Observe(ball, Vision.CanSeePoint(prey, p) || indicatorInView, p) && ShareBallSightings) Callout(ball, p, 5f);
+                bool indicatorInView = ball.Marked && InView(p);
+                bool visible = SeePoint(p) || indicatorInView;
+                // A teammate is showing it ("Red showed Blue where their ball is" is in everyone's feed and the marker is
+                // on every Prey's HUD): every Prey learns where it is and remembers it, even if it wasn't looking that way.
+                if (ball.Marked) perception.Inform(ball, p);
+                if (perception.Observe(ball, visible, p, visible ? NoticeDelay(p) : 0f) && ShareBallSightings) Callout(ball, p, 5f);
             }
             foreach (var b in match.Buckets.Values)
             {
                 if (!b.Dropped) continue;
                 Vector3 p = b.transform.position;
-                perception.Observe(b, Vision.CanSeePoint(prey, p + Vector3.up * 0.5f), p);
+                bool visible = SeePoint(p + Vector3.up * 0.5f);
+                perception.Observe(b, visible, p, visible ? NoticeDelay(p + Vector3.up * 0.5f) : 0f);
                 perception.Inform(b, p); // every Prey knows where a bucket fell
             }
             if (match.GateOpen)
             {
                 Vector3 g = match.Gate.transform.position;
-                if (perception.Observe(match.Gate, Vision.CanSeePoint(prey, g + Vector3.up * 1.6f), g)) Callout(match.Gate, g, 5f);
+                bool visible = SeePoint(g + Vector3.up * 1.6f);
+                if (perception.Observe(match.Gate, visible, g, visible ? NoticeDelay(g + Vector3.up * 1.6f) : 0f)) Callout(match.Gate, g, 5f);
             }
         }
 
@@ -599,14 +762,22 @@ namespace HunterVsPrey
             return BtStatus.Running;
         }
 
-        /// <summary>Lead the moving Hunter and compensate for paintball drop, with a small human aim error.</summary>
+        /// <summary>
+        /// Lead the moving Hunter and allow for the paintball's drop, as well as this bot can (bot profile):
+        /// the aim is off by more the further away it is, and only part of the right lead and arc may be allowed for.
+        /// </summary>
         BtStatus Shoot()
         {
-            if (previous != Act.Fight) aimError = Random.insideUnitSphere * 0.3f;
+            if (previous != Act.Fight)
+            {
+                aimErrorDir = Random.insideUnitSphere;
+                leadSkill = skill.SampleLead();
+            }
             float t = threatDist / Paintball.Speed;
-            Vector3 aim = threat.Chest + perception.Velocity(threat) * t + Vector3.up * (0.5f * Paintball.Drop * t * t) + aimError;
+            Vector3 lead = perception.Velocity(threat) * t + Vector3.up * (0.5f * Paintball.Drop * t * t);
+            Vector3 aim = threat.Chest + lead * leadSkill + aimErrorDir * skill.MissAt(threatDist);
             output = Drive(Vector3.zero, aim, false, dt);
-            if (Vector3.Angle(prey.Eye.forward, aim - prey.EyePos) < 2.5f
+            if (Vector3.Angle(prey.Eye.forward, aim - prey.EyePos) < skill.FireWithin
                 && !Physics.Linecast(prey.EyePos, aim, Layers.EnvMask, QueryTriggerInteraction.Ignore))
                 output.primary = true;
             return BtStatus.Running;
@@ -615,11 +786,14 @@ namespace HunterVsPrey
         BtStatus Flee()
         {
             Vector3 lookBack = threatPos + Vector3.up * 1.2f;
+            // Stop and look back only when it's (believed) far AND I'm no longer sure it's on my tail: stopping with a
+            // Hunter just around the corner gets you tagged, so while I'm sure it's following me I keep running.
+            bool canCheck = !threatSeen && !Exposed && threatDist > PeekMinDist && threatBelief < SureChasing;
             // reached cover: stop and look back for a moment before deciding what next (like a human peeking)
             if (peekLeft > 0f)
             {
                 peekLeft -= dt;
-                if (!threatSeen && !Exposed && threatDist > PeekMinDist)
+                if (canCheck)
                 {
                     output = Drive(Vector3.zero, lookBack, false, dt);
                     return BtStatus.Running;
@@ -628,8 +802,7 @@ namespace HunterVsPrey
             }
             fleeTimer -= dt;
             bool arrived = Arrived(1.5f);
-            // only when it's (believed) far: stopping with a Hunter just around the corner gets you tagged
-            if (arrived && !peeked && !threatSeen && !Exposed && threatDist > PeekMinDist)
+            if (arrived && !peeked && canCheck)
             {
                 peeked = true;
                 peekLeft = PeekTime;
@@ -693,7 +866,10 @@ namespace HunterVsPrey
             return best;
         }
 
-        /// <summary>A reachable spot ~9 m away, away from the Hunter, preferably out of its line of sight.</summary>
+        /// <summary>
+        /// A reachable spot ~9 m away, away from the Hunter, preferably out of its line of sight.
+        /// Right after breaking line of sight with a chaser (a juke), also off the line it was running on.
+        /// </summary>
         Vector3 PickFleePoint(Vector3 hunterPos) => PickFleePoint(hunterPos, true) ?? PickFleePoint(hunterPos, false) ?? prey.transform.position;
 
         Vector3? PickFleePoint(Vector3 hunterPos, bool checkRoute)
@@ -718,6 +894,9 @@ namespace HunterVsPrey
                               - Vector3.Dot((s.Value - me).normalized, (hunterPos - me).normalized) * 6f;
                 foreach (var a in exploreAvoid) if (Vector3.Distance(s.Value, a) < 6f) score -= 6f; // other known Hunters
                 if (Physics.Linecast(hunterPos + Vector3.up * 1.6f, s.Value + Vector3.up, Layers.EnvMask)) score += 5f; // cover
+                // juke: it will look for me further along the way it was running, so turn off that line
+                if (Time.time < jukeUntil && jukeAvoidDir.sqrMagnitude > 0.01f)
+                    score -= Mathf.Max(0f, Vector3.Dot((s.Value - me).normalized, jukeAvoidDir.normalized)) * 8f;
                 if (score > bestScore) { bestScore = score; best = s.Value; }
             }
             return best;
@@ -726,6 +905,7 @@ namespace HunterVsPrey
         protected override string FuzzySummary() =>
             (UsesSL ? "" : $"danger {danger:0.00}  ·  commit {commit:0.00}  ·  shoot {shootDesire:0.00}  ·  " +
                            (camper ? $"courage {courage:0.00} vs camper {camperDist:0}m  ·  " : "")) +
-            $"{(threat ? $"{threat.DisplayName} {threatDist:0}m" : "no threat")}  ·  goal {goal}{(goal != Goal.None ? $" {goalDist:0}m" : "")}";
+            $"{(threat ? $"{threat.DisplayName} {threatDist:0}m{(threatSeen ? "" : threatBelief >= SureChasing ? " (on my tail?)" : " (last seen)")}" : "no threat")}" +
+            $"{(threatBelief > 0f && !threatSeen ? $"  ·  still chasing {threatBelief:0.00}" : "")}  ·  goal {goal}{(goal != Goal.None ? $" {goalDist:0}m" : "")}";
     }
 }

@@ -5,20 +5,21 @@ using UnityEngine.AI;
 namespace HunterVsPrey
 {
     /// <summary>
-    /// Fair first-person vision for bots: a 110° view cone, limited range, and walls block line of sight.
+    /// Fair first-person vision for bots: a view cone (110° for the original bots, the width of a player's screen
+    /// for human-like ones; see the bot profile), limited range, and walls block line of sight.
     /// Bots never read an enemy's position unless this says they can see it (Hunter X-Ray is the one exception).
     /// </summary>
     public static class Vision
     {
         public const float Fov = 110f, Range = 40f;
 
-        public static bool CanSee(Actor viewer, Actor target)
+        public static bool CanSee(Actor viewer, Actor target, float fov = Fov, float range = Range)
         {
             if (!target.IsActive) return false;
             Vector3 eye = viewer.EyePos;
             Vector3 to = target.Chest - eye;
-            if (to.magnitude > Range) return false;
-            if (Vector3.Angle(viewer.Eye.forward, to) > Fov * 0.5f) return false;
+            if (to.magnitude > range) return false;
+            if (Vector3.Angle(viewer.Eye.forward, to) > fov * 0.5f) return false;
             Vector3 head = target.transform.position + Vector3.up * (target.Motor.IsCrouched ? 0.7f : 1.6f);
             if (Clear(eye, target.Chest) || Clear(eye, head)) return true;
             // Up close a player would duck to look under a wagon / beam: peek from knee height.
@@ -32,36 +33,45 @@ namespace HunterVsPrey
         static bool Clear(Vector3 a, Vector3 b) => !Physics.Linecast(a, b, Layers.EnvMask, QueryTriggerInteraction.Ignore);
 
         /// <summary>Same rules for objects (balls, buckets, the Gate).</summary>
-        public static bool CanSeePoint(Actor viewer, Vector3 point, float range = Range)
+        public static bool CanSeePoint(Actor viewer, Vector3 point, float range = Range, float fov = Fov)
         {
             Vector3 eye = viewer.EyePos;
             Vector3 to = point - eye;
             if (to.magnitude > range) return false;
-            if (Vector3.Angle(viewer.Eye.forward, to) > Fov * 0.5f) return false;
+            if (Vector3.Angle(viewer.Eye.forward, to) > fov * 0.5f) return false;
             return !Physics.Linecast(eye, point, Layers.EnvMask, QueryTriggerInteraction.Ignore);
         }
     }
 
     /// <summary>
-    /// What a bot knows. Anything newly in view is only *noticed* after a human-like reaction delay
-    /// (200–300 ms of continuous sight). Once noticed it's tracked while visible and remembered
-    /// (last known position + estimated velocity) after it disappears.
+    /// What a bot knows. Anything newly in view is only *noticed* after a reaction delay of continuous sight
+    /// (set by the bot profile: longer at the edge of view, far away or when the target stands still).
+    /// Something it knew about in the last few seconds is recognised again with just the base reaction time
+    /// (you expect the Hunter that just ducked behind a wall to come back out).
+    /// Once noticed it's tracked while visible and remembered (last known position + estimated velocity)
+    /// after it disappears.
     /// </summary>
     public class Perception
     {
         public const float ReactionMin = 0.2f, ReactionMax = 0.3f;
+        /// <summary>Seconds a sighting stays fresh in memory, so it's recognised again quickly.</summary>
+        public const float FamiliarFor = 5f;
+
+        /// <summary>The looker's skill: how long noticing takes (null = the original 200–300 ms).</summary>
+        public BotSkill Skill { get; set; }
 
         class Entry
         {
-            public float visibleSince = -1f, delay, lastSeen = -999f;
-            public bool noticed;
+            public float visibleSince = -1f, reaction, progress, progressAt, lastSeen = -999f;
+            public bool noticed, familiar;
             public Vector3 lastPos, vel;
         }
 
         readonly Dictionary<Object, Entry> entries = new();
 
         /// <summary>Feed one observation. Returns true if the bot currently sees AND has noticed it.</summary>
-        public bool Observe(Object key, bool visibleNow, Vector3 pos)
+        /// <param name="extraDelay">Extra seconds it takes to notice right now (off to the side, far, standing still).</param>
+        public bool Observe(Object key, bool visibleNow, Vector3 pos, float extraDelay = 0f)
         {
             if (!entries.TryGetValue(key, out var e)) entries[key] = e = new Entry();
             if (!visibleNow)
@@ -72,10 +82,20 @@ namespace HunterVsPrey
             }
             if (e.visibleSince < 0f)
             {
-                e.visibleSince = Time.time;
-                e.delay = Random.Range(ReactionMin, ReactionMax);
+                e.visibleSince = e.progressAt = Time.time;
+                e.progress = 0f;
+                e.reaction = Skill != null ? Skill.SampleReaction() : Random.Range(ReactionMin, ReactionMax);
+                e.familiar = Time.time - e.lastSeen < FamiliarFor;
             }
-            if (!e.noticed && Time.time - e.visibleSince >= e.delay) e.noticed = true;
+            if (!e.noticed)
+            {
+                // Fills up while it stays in view; how fast depends on how noticeable it is right now,
+                // so something drifting from the edge of view toward the centre gets noticed sooner.
+                float need = e.reaction + (e.familiar ? 0f : extraDelay);
+                e.progress += (Time.time - e.progressAt) / Mathf.Max(0.01f, need);
+                e.progressAt = Time.time;
+                if (e.progress >= 0.99999f) e.noticed = true;
+            }
             if (!e.noticed) return false;
             Track(e, pos, Time.time);
             return true;
@@ -197,8 +217,9 @@ namespace HunterVsPrey
 
     /// <summary>
     /// Base for bots: follows A* paths over the navmesh (Unity's NavMesh.CalculatePath is A* on navmesh polygons),
-    /// auto-jumps low walls, slides under low beams, and turns at a human-like rate.
-    /// Also handles team callouts (like voice chat) and knowing who just hit you.
+    /// auto-jumps low walls, slides under low beams, and turns like a person moving a mouse (see <see cref="HumanAim"/>).
+    /// Also handles team callouts (like voice chat), knowing who just hit you, and hesitating before a change of plan.
+    /// How human all of this is comes from the active <see cref="BotProfile"/>.
     /// </summary>
     public abstract class BotBase : InputProvider
     {
@@ -207,7 +228,14 @@ namespace HunterVsPrey
         protected readonly Perception perception = new();
         protected Explorer explorer; // created in InitBase: Random can't run in a MonoBehaviour field initializer
         protected BehaviourTree tree;
-        protected const float TurnRate = 320f; // deg/s, no instant 180° snaps
+        /// <summary>Scripted look-arounds (glancing back, scanning a search spot), deg/s.</summary>
+        protected const float TurnRate = 320f;
+        /// <summary>This bot's reaction times, aim, mistakes and teamwork (the active profile + its own variation).</summary>
+        protected BotSkill skill;
+        HumanAim aim;
+
+        /// <summary>The profile this bot plays with ("Human", "Robot"...).</summary>
+        public string ProfileName => skill != null ? BotProfiles.DisplayName(skill.Profile) : "";
 
         /// <summary>Points the explorer should keep away from (filled by the subclass).</summary>
         protected readonly List<Vector3> exploreAvoid = new();
@@ -233,7 +261,18 @@ namespace HunterVsPrey
         /// Shadow = attached to a HUMAN player to record SL training data. It perceives the match exactly like a bot
         /// would (vision cone, reaction delay, memory), works out what the human is doing (the label), and never steers.
         /// </summary>
-        public bool Shadow { get; protected set; }
+        public bool Shadow { get; private set; }
+
+        /// <summary>
+        /// Switch to recording a human. The recorder always perceives with the original Robot timing, so the
+        /// training data doesn't depend on which bot profile is being tuned.
+        /// </summary>
+        protected void BecomeShadow()
+        {
+            Shadow = true;
+            skill = new BotSkill(BotProfiles.Robot);
+            perception.Skill = skill;
+        }
         float sampleTimer;
         /// <summary>When the last training row was written (quick events since then still get labelled).</summary>
         protected float lastSampleAt = -99f;
@@ -297,7 +336,7 @@ namespace HunterVsPrey
         // ---------------- team callouts ----------------
 
         // A callout takes a moment to say and hear, so it arrives with a delay and as slightly old info.
-        const float CalloutDelayMin = 0.8f, CalloutDelayMax = 1.4f;
+        // How often bots bother, how long it takes and how vague it is all come from the profile.
         readonly List<(Object key, Vector3 pos, float arrive, float age)> inbox = new();
         readonly Dictionary<Object, float> lastCallout = new();
 
@@ -307,17 +346,20 @@ namespace HunterVsPrey
             if (Shadow) return; // the real human does their own talking
             if (lastCallout.TryGetValue(key, out var t) && Time.time - t < every) return;
             lastCallout[key] = Time.time;
-            TeamCallout(match, self.Team, key, pos, self);
+            if (!skill.RollCallout()) return; // didn't mention it this time (may next time, `every` s from now)
+            TeamCallout(match, self.Team, key, pos + skill.SampleCalloutError(), self, skill);
         }
 
-        public static void TeamCallout(MatchManager m, Team team, Object key, Vector3 pos, Actor from)
+        public static void TeamCallout(MatchManager m, Team team, Object key, Vector3 pos, Actor from, BotSkill speaker)
         {
             foreach (var a in m.AllActors)
-                if (a != from && a.Team == team && a.IsActive && a.Input is BotBase bot) // humans (and their shadows) don't hear bot callouts
-                {
-                    float delay = Random.Range(CalloutDelayMin, CalloutDelayMax);
-                    bot.inbox.Add((key, pos, Time.time + delay, delay));
-                }
+            {
+                if (a == from || a.Team != team || !a.IsActive) continue;
+                float delay = speaker.SampleCalloutDelay();
+                if (a.Input is BotBase bot) bot.inbox.Add((key, pos, Time.time + delay, delay));
+                // the human hears the callouts that matter to them (their ball, the Gate) as a feed line + HUD marker
+                else if (a.IsHuman) m.Pings.Hear(a, from, key, pos, delay);
+            }
         }
 
         /// <summary>Deliver callouts whose delay has passed; also learn where a hit came from.</summary>
@@ -388,6 +430,70 @@ namespace HunterVsPrey
             explorer = new Explorer();
             stuckCheckPos = lastPos = a.transform.position;
             destination = a.transform.position;
+            skill = new BotSkill(BotProfiles.Active);
+            perception.Skill = skill;
+            aim = new HumanAim();
+        }
+
+        /// <summary>Extra seconds to notice something at this point right now: off to the side, far away, or a player standing still.</summary>
+        protected float NoticeDelay(Vector3 point, Actor target = null)
+        {
+            Vector3 to = point - self.EyePos;
+            bool still = false;
+            if (target)
+            {
+                Vector3 v = target.Motor.Velocity; v.y = 0f;
+                still = v.magnitude < 1f;
+            }
+            return skill.NoticeDelay(Vector3.Angle(self.Eye.forward, to), to.magnitude, still);
+        }
+
+        /// <summary>Is the target in my view (my profile's field of view and range) and not behind a wall?</summary>
+        protected bool See(Actor target) => Vision.CanSee(self, target, skill.Fov, skill.Range);
+        /// <summary>Same for a point (a ball, a bucket, the Gate).</summary>
+        protected bool SeePoint(Vector3 point) => Vision.CanSeePoint(self, point, skill.Range, skill.Fov);
+        /// <summary>Is this point inside my field of view (walls ignored)?</summary>
+        protected bool InView(Vector3 point) => Vector3.Angle(self.Eye.forward, point - self.EyePos) < skill.Fov * 0.5f;
+
+        // ---------------- hesitation ----------------
+
+        int committedPlan = -1;
+        bool hesitating;
+        float hesitateUntil;
+        ActorInput lastCommittedInput;
+
+        /// <summary>
+        /// When the plan (BT branch or SL choice) changes, keep doing what we were physically doing for a moment
+        /// (same walking direction, no turning, no button presses) before switching, like a person deciding.
+        /// Flipping back to the old plan during that moment cancels the switch.
+        /// </summary>
+        /// <param name="instant">Switch without hesitating (e.g. a Hunter's tag, which has its own swing delay).</param>
+        protected ActorInput Hesitate(ActorInput fresh, int plan, bool instant = false)
+        {
+            if (committedPlan < 0 || plan == committedPlan || instant)
+            {
+                committedPlan = plan;
+                hesitating = false;
+                lastCommittedInput = fresh;
+                return fresh;
+            }
+            if (!hesitating)
+            {
+                hesitating = true;
+                hesitateUntil = Time.time + skill.SampleHesitation();
+            }
+            if (Time.time >= hesitateUntil)
+            {
+                committedPlan = plan;
+                hesitating = false;
+                lastCommittedInput = fresh;
+                return fresh;
+            }
+            var held = lastCommittedInput;
+            held.yawDelta = held.pitchDelta = 0f;
+            held.jump = held.primary = held.xray = held.mark = false;
+            aim.Stop(); // start the new turn from rest once decided
+            return held;
         }
 
         protected void GoTo(Vector3 dest)
@@ -463,16 +569,18 @@ namespace HunterVsPrey
             bool unsticking = unstickTimer > 0f;
             if (unsticking) { unstickTimer -= dt; moveDir = Quaternion.Euler(0, stuckCount % 2 == 0 ? -70 : 70, 0) * moveDir; }
 
-            // face where we look (enemy) or where we go
+            // face where we look (enemy) or where we go, turning like a person (or a robot, per the profile)
             Vector3 face = lookAt.HasValue ? lookAt.Value - self.EyePos : moveDir;
             if (face.sqrMagnitude > 0.001f)
             {
                 float targetYaw = Mathf.Atan2(face.x, face.z) * Mathf.Rad2Deg;
-                i.yawDelta = Mathf.Clamp(Mathf.DeltaAngle(self.Motor.Yaw, targetYaw), -TurnRate * dt, TurnRate * dt);
                 float flat = new Vector2(face.x, face.z).magnitude;
                 float targetPitch = lookAt.HasValue ? -Mathf.Atan2(face.y, flat) * Mathf.Rad2Deg : 0f;
-                i.pitchDelta = Mathf.Clamp(Mathf.DeltaAngle(self.Motor.Pitch, targetPitch), -TurnRate * dt, TurnRate * dt);
+                Vector2 turn = aim.Step(skill, self.Motor.Yaw, self.Motor.Pitch, targetYaw, targetPitch, lookAt.HasValue, dt);
+                i.yawDelta = turn.x;
+                i.pitchDelta = turn.y;
             }
+            else aim.Stop();
 
             if (moveDir != Vector3.zero)
             {

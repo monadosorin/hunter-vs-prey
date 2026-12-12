@@ -14,6 +14,23 @@ namespace HunterVsPrey
         const float Margin = 1.5f;
         static Vector3 reachRef;           // a point every legal spot must be reachable from
 
+        // The 3 × 3 districts (see ArenaBuilder), indexed [west→east, south→north].
+        static readonly string[,] Districts =
+        {
+            { "Ruins", "Hedge garden", "Warehouse" },
+            { "Train yard", "Plaza", "Residential street" },
+            { "Construction site", "Market", "Container yard" },
+        };
+
+        /// <summary>Which district a point is in ("Market"), for callouts a player can understand.</summary>
+        public static string DistrictName(Vector3 p)
+        {
+            const float Edge = Half / 3f; // districts are 32 m: boundaries at ±16
+            int gx = p.x < -Edge ? 0 : p.x > Edge ? 2 : 1;
+            int gz = p.z < -Edge ? 0 : p.z > Edge ? 2 : 1;
+            return Districts[gx, gz];
+        }
+
         public static void BakeNavMesh(Transform arenaRoot, Vector3 reachableReference)
         {
             var sources = new List<NavMeshBuildSource>();

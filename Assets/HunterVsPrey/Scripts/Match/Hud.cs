@@ -16,7 +16,11 @@ namespace HunterVsPrey
         /// <summary>Virtual canvas size (H is 1080 on a 16:9 screen; W grows on wider screens).</summary>
         float W, H, scale = 1f;
 
-        void Awake() => match = GetComponent<MatchManager>();
+        void Awake()
+        {
+            match = GetComponent<MatchManager>();
+            BotProfiles.Refresh(); // picks up profiles duplicated since the last match
+        }
 
         void Styles()
         {
@@ -59,6 +63,7 @@ namespace HunterVsPrey
                 Crosshair();
                 HitMarker(local);
                 TeammateMarkers(local);
+                PingMarkers();
                 if (local is HunterActor h) HunterPanel(h);
                 else if (local is PreyActor p) PreyPanel(p);
             }
@@ -95,6 +100,16 @@ namespace HunterVsPrey
             foreach (var a in match.AllActors)
                 if (a != local && a.IsActive && a.Team == local.Team)
                     Marker(a.Chest, a is PreyActor pa ? Palette.Of(pa.Color) : new Color(0.75f, 0.55f, 1f), a.DisplayName, MarkerKind.Person);
+        }
+
+        /// <summary>
+        /// Where a bot teammate said your ball / the Gate is (for a few seconds after the callout). Pinned to the screen
+        /// edge when it's behind you, like a waypoint; it marks where they saw it, give or take the callout's accuracy.
+        /// </summary>
+        void PingMarkers()
+        {
+            foreach (var p in match.Pings.Active)
+                Marker(p.pos + Vector3.up * 0.5f, p.color, $"{p.label}?", p.key is Gate ? MarkerKind.Bucket : MarkerKind.Ball);
         }
 
         // ---------------- AI debug (B) ----------------
@@ -148,6 +163,8 @@ namespace HunterVsPrey
             SlSettings.HunterBrain = BrainToggle(new Rect(x, y, w, 26), "Hunter AI", SlSettings.HunterBrain, HunterBot.SlAvailable);
             y += 30;
             SlSettings.PreyBrain = BrainToggle(new Rect(x, y, w, 26), "Prey AI", SlSettings.PreyBrain, PreyBot.SlAvailable);
+            y += 30;
+            ProfilePicker(new Rect(x, y, w, 26));
             y += 32;
             GUI.backgroundColor = SlSettings.Recording ? new Color(1f, 0.45f, 0.45f) : Color.white;
             if (GUI.Button(new Rect(x, y, w, 30), SlSettings.Recording
@@ -185,6 +202,25 @@ namespace HunterVsPrey
             GUI.enabled = true;
             GUI.backgroundColor = Color.white;
             return slReady ? value : BrainKind.BehaviourTree;
+        }
+
+        /// <summary>"Bot profile: [<] Human [>]" — how human every bot plays (Resources/BotProfiles, edit in the Inspector).</summary>
+        void ProfilePicker(Rect r)
+        {
+            GUI.Label(new Rect(r.x, r.y + 3, 90, r.height), "Bot profile", small);
+            var all = BotProfiles.All;
+            Rect nameRect = new(r.x + 95 + 34, r.y, r.width - 95 - 68, r.height);
+            if (all.Length == 0)
+            {
+                Box(nameRect, "Robot (no profile files)", center);
+                return;
+            }
+            int idx = System.Array.IndexOf(all, BotProfiles.Active);
+            if (idx < 0) idx = 0;
+            if (GUI.Button(new Rect(r.x + 95, r.y, 30, r.height), "<")) idx = (idx + all.Length - 1) % all.Length;
+            if (GUI.Button(new Rect(r.x + r.width - 30, r.y, 30, r.height), ">")) idx = (idx + 1) % all.Length;
+            BotProfiles.Active = all[idx];
+            Box(nameRect, BotProfiles.DisplayName(all[idx]), center);
         }
 
         /// <summary>Small REC badge: what the recorder thinks you're doing right now (the label being saved).</summary>
@@ -321,16 +357,18 @@ namespace HunterVsPrey
             if (match.TeamXrayLeft > 0f)
                 Box(new Rect(W / 2 - 230, 150, 460, 36), $"X-RAY! The Hunters can see you  ({match.TeamXrayLeft:0.0}s)", mid, new Color(0.75f, 0.1f, 0.1f));
 
-            // Shared Prey knowledge: balls a teammate is showing right now (10 s), dropped buckets.
+            // Shared Prey knowledge: balls a teammate is showing right now (10 s), revealed balls, dropped buckets.
             // A shown ball's indicator is visible through walls, but only when you look its way (no edge arrow),
-            // so you have to turn and find it. Everything else (other balls, the Gate) has to be found by exploring.
+            // so you have to turn and find it. Your own ball, once revealed (not found for a minute), is a waypoint:
+            // always on screen, pinned to the edge when it's behind you. Everything else has to be found by exploring.
             foreach (var kv in match.Balls)
             {
                 var ball = kv.Value;
                 if (!ball || !ball.Marked) continue;
+                bool mine = p.Carried.Exists(b => b.Color == kv.Key && !b.Full);
                 Vector3 vp = Camera.main.WorldToViewportPoint(ball.transform.position);
-                if (vp.z <= 0f || vp.x < 0f || vp.x > 1f || vp.y < 0f || vp.y > 1f) continue; // not in view
-                bool mine = p.Carried.Exists(b => b.Color == kv.Key);
+                bool inView = vp.z > 0f && vp.x >= 0f && vp.x <= 1f && vp.y >= 0f && vp.y <= 1f;
+                if (!inView && !(mine && ball.Revealed)) continue;
                 Marker(ball.transform.position, Palette.Of(kv.Key), mine ? "MY BALL" : $"{kv.Key}'s ball", MarkerKind.Ball);
             }
             foreach (var b in match.Buckets.Values)
@@ -390,7 +428,7 @@ namespace HunterVsPrey
             Box(new Rect(W / 2 - 380, H - 54, 760, 40),
                 $"{who}  ·  [V] {mode}  ·  LMB/RMB switch player", mid);
             if (cam.Target && cam.CurrentMode != PlayerCamera.Mode.Ghost && cam.Target.Input is BotBase bot)
-                Box(new Rect(W / 2 - 330, H - 112, 660, 52), $"AI  {bot.BrainText}", small);
+                Box(new Rect(W / 2 - 330, H - 112, 660, 52), $"AI ({bot.ProfileName})  {bot.BrainText}", small);
             if (cam.Target is HunterActor h && h.XrayActive && cam.CurrentMode != PlayerCamera.Mode.Ghost)
                 foreach (var p in match.Prey)
                     if (p.IsActive) Marker(p.Chest, Palette.Of(p.Color), p.DisplayName, MarkerKind.Person);

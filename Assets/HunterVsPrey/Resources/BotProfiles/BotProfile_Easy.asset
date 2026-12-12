@@ -1,0 +1,51 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 6dbb7e228ef8e8e44a0d3989a0e8b8b9, type: 3}
+  m_Name: BotProfile_Easy
+  m_EditorClassIdentifier: Assembly-CSharp::HunterVsPrey.BotProfile
+  fieldOfView: 112
+  visionRange: 60
+  reactionTime:
+    min: 0.4
+    max: 0.6
+  edgeOfViewDelay: 0.6
+  delayPer10m: 0.2
+  stillTargetDelay: 0.5
+  maxTurnSpeed: 300
+  aimSettleTime: 0.35
+  aimOvershoot: 0.25
+  handWobble: 1.2
+  missBase: 0.3
+  missPer10m: 0.6
+  leadSkill:
+    min: 0.2
+    max: 0.7
+  fireWithin: 6
+  swingDelay:
+    min: 0.2
+    max: 0.4
+  earlySwingChance: 0.35
+  swingAtFlashingChance: 0.5
+  chaseLead: 0.2
+  xrayReadTime:
+    min: 1.2
+    max: 1.6
+  xrayEdgeError: 0.25
+  calloutChance: 0.6
+  calloutDelay:
+    min: 1.5
+    max: 3
+  calloutError: 5
+  hesitation:
+    min: 0.3
+    max: 0.5
+  variation: 0.2
