@@ -29,6 +29,8 @@ namespace HunterVsPrey
 
         readonly List<Ping> pings = new();
         readonly Dictionary<Object, float> lastHeard = new();
+        /// <summary>Where the human was last told the Gate is (it stands all match: only re-told if it moved).</summary>
+        Vector3? gateToldAt;
 
         /// <summary>A bot on <paramref name="listener"/>'s team called something out.</summary>
         public void Hear(Actor listener, Actor speaker, Object key, Vector3 pos, float delay)
@@ -42,6 +44,8 @@ namespace HunterVsPrey
             }
             else if (key is Gate)
             {
+                if (gateToldAt is { } told && (told - pos).sqrMagnitude < 12f * 12f) return; // already told (and it hasn't moved)
+                gateToldAt = pos;
                 what = "the Gate";
                 color = Palette.GateGold;
             }
@@ -69,6 +73,15 @@ namespace HunterVsPrey
                     m.Log(p.message);
                 }
             }
+        }
+
+        /// <summary>The fresh callout about this thing, if the human has heard one.</summary>
+        public bool TryGet(Object key, out Ping ping)
+        {
+            foreach (var p in pings)
+                if (p.announced && p.key == key) { ping = p; return true; }
+            ping = null;
+            return false;
         }
 
         /// <summary>Callouts the human has heard and that are still fresh (for the HUD).</summary>

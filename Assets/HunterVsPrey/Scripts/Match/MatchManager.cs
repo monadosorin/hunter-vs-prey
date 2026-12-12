@@ -31,8 +31,9 @@ namespace HunterVsPrey
         public readonly List<PreyActor> Prey = new();
         public readonly Dictionary<PreyColor, Bucket> Buckets = new();
         public readonly Dictionary<PreyColor, Ball> Balls = new();
+        /// <summary>Stands (closed) from the start of the match; opens once every bucket has been brought to it.</summary>
         public Gate Gate { get; private set; }
-        public bool GateOpen => Gate != null;
+        public bool GateOpen => Gate != null && Gate.IsOpen;
         public Actor LocalActor { get; private set; }
         public PlayerCamera Cam { get; private set; }
         public IEnumerable<Actor> AllActors => Hunters.Cast<Actor>().Concat(Prey);
@@ -170,14 +171,21 @@ namespace HunterVsPrey
                 ballTimers[c] = 0.5f;
             }
 
+            // the Gate stands closed somewhere on the outer wall, well away from the Hunters' spawn
+            Gate = Gate.Create();
+            PlaceGate(InitialGateHunterClearance);
+
             if (LocalActor) Cam.FollowLocal(LocalActor);
             else Cam.StartSpectating();
 
             TimeLeft = matchDuration;
             State = Phase.Playing;
             SlRecorder.BeginMatch();
-            Log($"Fill every bucket with {Bucket.Capacity} balls to open the Gate!");
+            Log($"Fill your bucket with {Bucket.Capacity} balls and bring it to the Gate. All {Buckets.Count} buckets open it!");
         }
+
+        /// <summary>At the start the Gate is placed at least this far from both Hunters (they shouldn't spawn next to it).</summary>
+        const float InitialGateHunterClearance = 30f;
 
         T CreateActor<T>(string name, Vector3 pos, float yaw, Color body, Color visor) where T : Actor
         {
@@ -343,24 +351,30 @@ namespace HunterVsPrey
 
         // ---------------- gate ----------------
 
-        public bool GateConditionMet => Buckets.Values.All(b => b.Full && !b.Dropped);
-
         void UpdateGate(float dt)
         {
-            if (Gate == null)
-            {
-                if (GateConditionMet)
-                {
-                    Gate = Gate.Create();
-                    PlaceGate();
-                    Log("THE GATE HAS APPEARED!");
-                }
-                return;
-            }
+            if (Gate == null) return;
             if (Gate.Camp.Tick(Gate.transform.position, gateCampRadius, gateCampTime, Hunters, dt))
             {
-                PlaceGate();
+                PlaceGate(); // the buckets already brought to it move with it
                 Log("The Gate was camped and teleported!");
+            }
+            if (!Gate.IsOpen)
+            {
+                // bring full buckets to the Gate: they stay there (safe) until every bucket is in
+                foreach (var p in Prey)
+                {
+                    if (!p.IsActive || !Gate.InDeliverZone(p.transform.position)) continue;
+                    foreach (var b in p.Carried.ToList())
+                    {
+                        if (!b.Full) continue;
+                        Gate.Receive(b);
+                        Log($"{p.DisplayName} brought {(b.Color == p.Color ? "their" : $"{b.Color}'s")} bucket to the Gate ({Gate.DeliveredCount}/{Buckets.Count})");
+                    }
+                }
+                if (Gate.DeliveredCount < Buckets.Count) return;
+                Gate.SetOpen(true);
+                Log("THE GATE IS OPEN! Every Prey: get out!");
             }
             // Escaping takes you out of the arena; the match goes on until every surviving Prey is out (see CheckWin)
             foreach (var p in Prey)
@@ -375,11 +389,11 @@ namespace HunterVsPrey
             }
         }
 
-        void PlaceGate()
+        void PlaceGate(float hunterClearance = 10f)
         {
             var prey = ActivePositions(Prey);
             var hunters = ActivePositions(Hunters);
-            if (!Arena.TryGateSpot(prey, hunters, lastGatePos, out var pos, out var yaw))
+            if (!Arena.TryGateSpot(prey, hunters, lastGatePos, out var pos, out var yaw, hunterClearance))
                 pos = Arena.GroundSpot(hunters, 10f);
             Gate.PlaceAt(pos, yaw);
             lastGatePos = pos;

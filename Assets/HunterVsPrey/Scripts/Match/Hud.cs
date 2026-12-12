@@ -103,13 +103,14 @@ namespace HunterVsPrey
         }
 
         /// <summary>
-        /// Where a bot teammate said your ball / the Gate is (for a few seconds after the callout). Pinned to the screen
-        /// edge when it's behind you, like a waypoint; it marks where they saw it, give or take the callout's accuracy.
+        /// Where a bot teammate said the Gate is (for a few seconds after the callout). Pinned to the screen edge when
+        /// it's behind you, like a waypoint. Callouts about your ball are drawn with the ball markers (PreyPanel),
+        /// so a ball never gets two markers.
         /// </summary>
         void PingMarkers()
         {
             foreach (var p in match.Pings.Active)
-                Marker(p.pos + Vector3.up * 0.5f, p.color, $"{p.label}?", p.key is Gate ? MarkerKind.Bucket : MarkerKind.Ball);
+                if (p.key is Gate) Marker(p.pos + Vector3.up * 0.5f, p.color, $"{p.label}?", MarkerKind.Bucket);
         }
 
         // ---------------- AI debug (B) ----------------
@@ -239,11 +240,12 @@ namespace HunterVsPrey
         {
             float t = Mathf.Max(0, match.TimeLeft);
             Box(new Rect(W / 2 - 70, 10, 140, 44), $"{(int)t / 60}:{(int)t % 60:00}", big);
-            if (match.GateOpen)
+            if (match.Gate != null)
             {
                 var g = match.Gate.Camp;
-                string s = g.Progress > 0.05f ? $"GATE OPEN · camp {g.Progress * 100:0}%" : "GATE OPEN";
-                Box(new Rect(W / 2 - 110, 58, 220, 26), s, center, Palette.GateGold * 0.6f);
+                string s = match.GateOpen ? "GATE OPEN" : $"GATE CLOSED · {match.Gate.DeliveredCount}/{match.Buckets.Count} buckets in";
+                if (g.Progress > 0.05f) s += $" · camp {g.Progress * 100:0}%";
+                Box(new Rect(W / 2 - 160, 58, 320, 26), s, center, Palette.GateGold * (match.GateOpen ? 0.6f : 0.3f));
             }
         }
 
@@ -252,7 +254,7 @@ namespace HunterVsPrey
             float x = 12, y = 12;
             foreach (var b in match.Buckets.Values)
             {
-                string who = b.Dropped ? "DROPPED" : b.Holder.Escaped ? $"{b.Holder.DisplayName} (out)" : b.Holder.DisplayName;
+                string who = b.Delivered ? "AT THE GATE" : b.Dropped ? "DROPPED" : b.Holder.Escaped ? $"{b.Holder.DisplayName} (out)" : b.Holder.DisplayName;
                 Rect r = new(x, y, 210, 26);
                 GUI.color = new Color(0, 0, 0, 0.55f);
                 GUI.DrawTexture(r, white);
@@ -360,16 +362,19 @@ namespace HunterVsPrey
             // Shared Prey knowledge: balls a teammate is showing right now (10 s), revealed balls, dropped buckets.
             // A shown ball's indicator is visible through walls, but only when you look its way (no edge arrow),
             // so you have to turn and find it. Your own ball, once revealed (not found for a minute), is a waypoint:
-            // always on screen, pinned to the edge when it's behind you. Everything else has to be found by exploring.
+            // always on screen, pinned to the edge when it's behind you. A bot teammate's callout about your ball is
+            // a waypoint too, for a few seconds, at where they said it is. Exactly one marker per ball.
             foreach (var kv in match.Balls)
             {
                 var ball = kv.Value;
-                if (!ball || !ball.Marked) continue;
+                if (!ball) continue;
                 bool mine = p.Carried.Exists(b => b.Color == kv.Key && !b.Full);
                 Vector3 vp = Camera.main.WorldToViewportPoint(ball.transform.position);
                 bool inView = vp.z > 0f && vp.x >= 0f && vp.x <= 1f && vp.y >= 0f && vp.y <= 1f;
-                if (!inView && !(mine && ball.Revealed)) continue;
-                Marker(ball.transform.position, Palette.Of(kv.Key), mine ? "MY BALL" : $"{kv.Key}'s ball", MarkerKind.Ball);
+                if (ball.Marked && (inView || (mine && ball.Revealed)))
+                    Marker(ball.transform.position, Palette.Of(kv.Key), mine ? "MY BALL" : $"{kv.Key}'s ball", MarkerKind.Ball);
+                else if (mine && match.Pings.TryGet(ball, out var ping))
+                    Marker(ping.pos + Vector3.up * 0.5f, Palette.Of(kv.Key), "MY BALL?", MarkerKind.Ball);
             }
             foreach (var b in match.Buckets.Values)
                 if (b.Dropped) Marker(b.transform.position + Vector3.up * 0.5f, Palette.Of(b.Color), $"{b.Color}'s bucket", MarkerKind.Bucket);

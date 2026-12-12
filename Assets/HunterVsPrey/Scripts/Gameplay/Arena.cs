@@ -138,11 +138,11 @@ namespace HunterVsPrey
         ///  2. the gate frame doesn't overlap any obstacle
         ///  3. there's open clearance in front of it (not blocked by cover)
         ///  4. every living Prey can actually path to it
-        ///  5. (fairness) it's not right next to a Hunter or where the gate just was
+        ///  5. (fairness) it's not right next to a Hunter (<paramref name="hunterClearance"/>) or where the gate just was
         /// Otherwise reroll. After many failures step 5 is relaxed so it always resolves.
         /// </summary>
         public static bool TryGateSpot(List<Vector3> preyPositions, List<Vector3> hunterPositions, Vector3? previous,
-            out Vector3 pos, out float yaw)
+            out Vector3 pos, out float yaw, float hunterClearance = 10f)
         {
             for (int attempt = 0; attempt < 160; attempt++)
             {
@@ -179,7 +179,7 @@ namespace HunterVsPrey
 
                 if (strict)
                 {
-                    if (!FarFrom(pos, hunterPositions, 10f)) continue;                              // 5. fairness
+                    if (!FarFrom(pos, hunterPositions, hunterClearance)) continue;                  // 5. fairness
                     if (previous.HasValue && !FarFrom(pos, new[] { previous.Value }, 12f)) continue;
                 }
                 return true;

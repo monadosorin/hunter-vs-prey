@@ -12,12 +12,21 @@ Bots use a **Behaviour Tree + Fuzzy Logic** brain, or a **Supervised Learning** 
 
 If the map ever looks wrong, rebuild it: menu **Hunter vs Prey → Build Arena Scene**.
 
+## How to win
+
+- **Prey:** each Prey fills their bucket with **3 balls** of their colour, then **carries it to the Gate** (it stands
+  closed on the outer wall from the start; find it, or listen to your teammates). Once all 4 buckets are at the Gate
+  it opens, and every Prey still in the arena has to get out through it. A caught Prey drops their bucket: a teammate
+  whose own bucket is full (or already delivered) has to pick it up, finish it and bring it.
+- **Hunters:** catch every Prey, or stop them getting out before the 5 minutes are up. A Gate camped by a Hunter for
+  30 s moves somewhere else (the buckets already in it go with it).
+
 ## Controls
 
 WASD move · Shift run · Space jump · Ctrl/C slide (hold to crouch) · Esc frees the mouse
 
 - **Hunter:** LMB tag · Q team X-Ray (cooldown 20 s × 4 / Prey alive: 20 s with 4 Prey, 80 s with 1) · a paintball stuns for 2 s, then slows to half speed for 1.5 s
-- **Prey:** LMB paintball · RMB show a teammate their ball (indicator for 10 s, 20 s cooldown) · a ball nobody has
+- **Prey:** LMB paintball · RMB show a teammate their ball (not your own; indicator for 10 s, 20 s cooldown) · a ball nobody has
   collected 60 s after it appeared is revealed to every Prey until it's collected (your own becomes an on-screen
   waypoint; `MatchManager → Ball Reveal After` in the Inspector, 0 = off)
 - **When you're out:** R restart · M main menu · T fast-forward (editor only)

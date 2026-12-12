@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using UnityEngine;
 
 namespace HunterVsPrey
@@ -37,19 +38,22 @@ namespace HunterVsPrey
     }
 
     /// <summary>
-    /// Stores progress for one colour. Carried on a Prey's back; dropped where its carrier dies,
-    /// then picked up by a surviving Prey whose own buckets are already full. It never moves once dropped:
-    /// a Hunter camping it risks a long stun instead (see HunterActor.TakePaintball).
+    /// Stores progress for one colour. Carried on a Prey's back; once full it's brought to the Gate and left there.
+    /// Dropped where its carrier dies, then picked up by a surviving Prey whose own buckets are already full (or
+    /// delivered). It never moves once dropped: a Hunter camping it risks a long stun instead (see HunterActor.TakePaintball).
     /// </summary>
     public class Bucket : MonoBehaviour
     {
-        public const int Capacity = 4;
+        public const int Capacity = 3;
 
         public PreyColor Color { get; private set; }
         public int Count { get; private set; }
         public bool Full => Count >= Capacity;
         public PreyActor Holder { get; private set; }
-        public bool Dropped => Holder == null;
+        /// <summary>Brought to the Gate: it stays there, safe.</summary>
+        public bool Delivered { get; private set; }
+        /// <summary>Lying where its carrier was caught, waiting to be picked up.</summary>
+        public bool Dropped => Holder == null && !Delivered;
 
         GameObject ring;
 
@@ -90,13 +94,37 @@ namespace HunterVsPrey
             transform.localScale = Vector3.one;
             ring.SetActive(true);
         }
+
+        /// <summary>Left at the Gate: sits on top of the frame (everyone can see how many are in) and stays there.</summary>
+        public void DeliverTo(Gate gate, int slot)
+        {
+            if (Holder) Holder.Carried.Remove(this);
+            Holder = null;
+            Delivered = true;
+            transform.SetParent(gate.transform, false);
+            transform.localPosition = new Vector3(-1.05f + 0.7f * slot, Gate.Height + 0.15f, 0f);
+            transform.localRotation = Quaternion.identity;
+            transform.localScale = Vector3.one * 0.7f;
+            ring.SetActive(false);
+        }
     }
 
-    /// <summary>Exit gate. No colliders: it's purely a goal volume checked by distance.</summary>
+    /// <summary>
+    /// Exit gate. It stands closed (dark) from the start; the Prey bring their full buckets to it, and once every
+    /// bucket is in, it opens (lights up) and the Prey escape through it. No colliders: it's a goal volume checked by distance.
+    /// </summary>
     public class Gate : MonoBehaviour
     {
         public const float Width = 3f, Height = 3.2f;
+        /// <summary>Come this close with a full bucket to leave it at the Gate.</summary>
+        public const float DeliverRadius = 3f;
         public CampTimer Camp { get; } = new();
+        public bool IsOpen { get; private set; }
+        readonly List<Bucket> delivered = new();
+        public int DeliveredCount => delivered.Count;
+
+        Renderer portal;
+        Light glow;
 
         public static Gate Create()
         {
@@ -112,8 +140,32 @@ namespace HunterVsPrey
             light.transform.localPosition = Vector3.up * 2f;
             light.color = gold;
             light.range = 12f;
-            light.intensity = 3f;
-            return root.AddComponent<Gate>();
+            var gate = root.AddComponent<Gate>();
+            gate.portal = portal.GetComponent<Renderer>();
+            gate.glow = light;
+            gate.SetOpen(false);
+            return gate;
+        }
+
+        /// <summary>Closed: dark doorway, dim light. Open: the bright gold portal of the original Gate.</summary>
+        public void SetOpen(bool open)
+        {
+            IsOpen = open;
+            portal.sharedMaterial = open ? Palette.Get(new Color(1f, 0.9f, 0.55f), true) : Palette.Get(new Color(0.16f, 0.14f, 0.12f));
+            glow.intensity = open ? 3f : 0.8f;
+        }
+
+        /// <summary>A Prey standing here can leave its full buckets at the Gate.</summary>
+        public bool InDeliverZone(Vector3 p)
+        {
+            Vector3 d = p - transform.position; d.y = 0f;
+            return d.magnitude < DeliverRadius;
+        }
+
+        public void Receive(Bucket b)
+        {
+            delivered.Add(b);
+            b.DeliverTo(this, delivered.Count - 1);
         }
 
         public void PlaceAt(Vector3 pos, float yaw)

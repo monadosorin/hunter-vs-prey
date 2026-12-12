@@ -6,7 +6,8 @@ namespace HunterVsPrey
     /// Prey AI = Behaviour Tree (what to do, in priority order) + Fuzzy Logic (how much it wants to).
     ///
     ///   Prey (selector)
-    ///   ├─ Escape     Gate known, buckets full, fuzzy Commit ≥ Danger     → Run to the Gate
+    ///   ├─ Escape     Gate known and (carrying a full bucket, or it's open),
+    ///   │             fuzzy Commit ≥ Danger                                → Run to the Gate (leave the bucket / get out)
     ///   ├─ Fight      Hunter visible, loaded, fuzzy ShootDesire ≥ 0.60    → Aim (with lead) and shoot
     ///   ├─ Break Camp a Hunter is camping a dropped bucket, loaded,
     ///   │             fuzzy Courage ≥ 0.50                                 → Sneak into paintball range of the camper
@@ -399,7 +400,7 @@ namespace HunterVsPrey
                 if (!ball || ball.Marked || !perception.Noticed(ball)) continue;
                 if (prey.Carried.Exists(b => b.Color == ball.Color)) continue; // my own: just go get it
                 var bucket = match.Buckets[ball.Color];
-                if (bucket.Dropped || !bucket.Holder.IsActive) continue; // nobody to show it to
+                if (!bucket.Holder || !bucket.Holder.IsActive) continue; // nobody to show it to (dropped, or at the Gate)
                 if (Vector3.Distance(ball.transform.position, prey.EyePos) > PreyActor.MarkRange) continue;
                 markTarget = ball;
                 lookOverride = ball.transform.position;
@@ -499,7 +500,7 @@ namespace HunterVsPrey
             f[i++] = Feat.N(match.TimeLeft, match.matchDuration);
             f[i++] = Feat.B(prey.AllCarriedFull);
             f[i++] = Feat.B(match.GateOpen);
-            f[i++] = Feat.B(match.GateOpen && perception.Recall(match.Gate, 300f, out _));
+            f[i++] = Feat.B(match.Gate != null && perception.Recall(match.Gate, 300f, out _));
             int balls = 0;
             foreach (var b in prey.Carried) balls += b.Count;
             f[i++] = prey.Carried.Count > 0 ? balls / (float)(Bucket.Capacity * prey.Carried.Count) : 1f;
@@ -671,7 +672,7 @@ namespace HunterVsPrey
                 perception.Observe(b, visible, p, visible ? NoticeDelay(p + Vector3.up * 0.5f) : 0f);
                 perception.Inform(b, p); // every Prey knows where a bucket fell
             }
-            if (match.GateOpen)
+            if (match.Gate != null) // it stands (closed) all match: found by sight or a teammate's callout
             {
                 Vector3 g = match.Gate.transform.position;
                 bool visible = SeePoint(g + Vector3.up * 1.6f);
@@ -679,13 +680,17 @@ namespace HunterVsPrey
             }
         }
 
-        /// <summary>Gate (if my buckets are done) → a known ball for a bucket I carry → a known dropped bucket.</summary>
+        /// <summary>
+        /// The Gate (open: get out; closed: bring it a full bucket) → a known ball for a bucket I carry → a known dropped
+        /// bucket (once my own are full or delivered).
+        /// </summary>
         void ChooseGoal()
         {
             Goal g = Goal.None;
             Object key = null;
             Vector3 pos = default;
-            if (match.GateOpen && prey.AllCarriedFull && perception.Recall(match.Gate, 300f, out pos)) { g = Goal.Gate; key = match.Gate; }
+            bool carryingFull = prey.Carried.Exists(b => b.Full);
+            if (match.Gate != null && (match.GateOpen || carryingFull) && perception.Recall(match.Gate, 300f, out pos)) { g = Goal.Gate; key = match.Gate; }
             if (g == Goal.None)
                 foreach (var b in prey.Carried)
                     if (!b.Full && match.Balls.TryGetValue(b.Color, out var ball) && ball && perception.Recall(ball, 120f, out pos)) { g = Goal.Ball; key = ball; break; }

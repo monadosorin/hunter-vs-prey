@@ -271,13 +271,13 @@ namespace HunterVsPrey
             if (freshest < 2f) lastContact = Time.time;
             sinceContact = Time.time - lastContact;
 
-            if (match.GateOpen)
+            if (match.Gate != null) // stands (closed) all match: the Prey bring their buckets to it, so it's worth watching
             {
                 Vector3 g = match.Gate.transform.position;
                 bool visible = SeePoint(g + Vector3.up * 1.6f);
                 if (perception.Observe(match.Gate, visible, g, visible ? NoticeDelay(g + Vector3.up * 1.6f) : 0f)) Callout(match.Gate, g, 5f);
             }
-            gateKnown = match.GateOpen && perception.Recall(match.Gate, 300f, out gatePos);
+            gateKnown = match.Gate != null && perception.Recall(match.Gate, 300f, out gatePos);
 
             selectTimer -= dt;
             if (selectTimer <= 0f) { selectTimer = 0.2f; SelectTarget(); }

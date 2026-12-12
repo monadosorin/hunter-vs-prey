@@ -50,14 +50,17 @@ namespace HunterVsPrey
             if (i.mark && MarkCd <= 0f) TryMarkBall();
         }
 
-        /// <summary>The unmarked ball closest to the crosshair (within range, in line of sight), or null.</summary>
+        /// <summary>
+        /// The unmarked ball closest to the crosshair (within range, in line of sight), or null.
+        /// Only balls for someone else's bucket: you show a teammate their ball, there's no point "showing" yourself yours.
+        /// </summary>
         public Ball BallInSights()
         {
             Ball best = null;
             float bestAngle = MarkAngle;
             foreach (var b in match.Balls.Values)
             {
-                if (!b || b.Marked) continue;
+                if (!b || b.Marked || Carried.Exists(c => c.Color == b.Color)) continue;
                 Vector3 to = b.transform.position - EyePos;
                 if (to.magnitude > MarkRange) continue;
                 float ang = Vector3.Angle(Eye.forward, to);
